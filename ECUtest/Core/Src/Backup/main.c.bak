@@ -1,0 +1,419 @@
+#include "stm32f1xx_hal.h"
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+
+/* 引脚按题图配置：KEY1=PB0，KEY2=PB1，LED1/2/3=PA0/1/2，USART1=PA9/PA10。
+ * 若开发板 LED 为低电平点亮，只需交换 LED_ON_LEVEL/LED_OFF_LEVEL。 */
+#define KEY1_PORT GPIOB
+#define KEY1_PIN  GPIO_PIN_0
+#define KEY2_PORT GPIOB
+#define KEY2_PIN  GPIO_PIN_1
+#define LED1_PORT GPIOA
+#define LED1_PIN  GPIO_PIN_0
+#define LED2_PORT GPIOA
+#define LED2_PIN  GPIO_PIN_1
+#define LED3_PORT GPIOA
+#define LED3_PIN  GPIO_PIN_2
+#define LED_ON_LEVEL  GPIO_PIN_SET
+#define LED_OFF_LEVEL GPIO_PIN_RESET
+#define DEBOUNCE_MS 20U
+#define DOUBLE_CLICK_MS 300U
+#define LONG_PRESS_MS 1000U
+#define LED_PERIOD_MS 500U
+#define LED3_PULSE_MS 500U
+#define FLASH_PAGE_ADDRESS 0x0800FC00UL /* STM32F103C8 64 KiB 器件最后 1 KiB 页；须确保链接区不覆盖此页 */
+#define FLASH_MAGIC 0xC35AU
+
+UART_HandleTypeDef huart1;
+static volatile uint8_t uart_rx_byte;
+static volatile uint8_t uart_frame[6];
+static volatile uint8_t uart_frame_ready;
+static uint8_t uart_rx_state;
+
+static uint8_t count_value;
+static uint8_t led1_on;
+static uint8_t led2_enabled = 1U;
+static uint8_t led2_on;
+static uint8_t led3_on;
+static uint32_t led2_tick;
+static uint32_t led3_tick;
+static uint8_t display_dirty = 1U;
+static char status_text[17] = "READY";
+static uint32_t status_until;
+
+typedef struct {
+    GPIO_TypeDef *port;
+    uint16_t pin;
+    uint8_t stable;
+    uint8_t raw_last;
+    uint32_t raw_changed_at;
+    uint8_t pressed;
+    uint32_t pressed_at;
+} DebouncedKey;
+
+static DebouncedKey key1 = {KEY1_PORT, KEY1_PIN, 1U, 1U, 0U, 0U, 0U};
+static DebouncedKey key2 = {KEY2_PORT, KEY2_PIN, 1U, 1U, 0U, 0U, 0U};
+static uint8_t key2_pending_single;
+static uint8_t key2_long_fired;
+static uint8_t key2_second_press;
+static uint32_t key2_first_release_at;
+
+static void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART1_UART_Init(void);
+static void Error_Handler(void);
+static void ProcessKey1(uint32_t now);
+static void ProcessKey2(uint32_t now);
+static void ProcessUartFrame(void);
+static void DrawScreen(void);
+static void Flash_LoadCount(void);
+static uint8_t Flash_SaveCount(uint8_t value);
+
+/* OLED 驱动接口 */
+void OLED_Init(void);
+void OLED_ShowString(uint8_t Line, uint8_t Column, char *String);
+void OLED_ShowNum(uint8_t Line, uint8_t Column, uint32_t Number, uint8_t Length);
+
+int main(void)
+{
+    uint32_t now;
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART1_UART_Init();
+    OLED_Init();
+    Flash_LoadCount();
+    led2_tick = HAL_GetTick();
+    (void)HAL_UART_Receive_IT(&huart1, (uint8_t *)&uart_rx_byte, 1U);
+    DrawScreen();
+
+    while (1)
+    {
+        now = HAL_GetTick();
+        ProcessKey1(now);
+        ProcessKey2(now);
+
+        if ((uint32_t)(now - led2_tick) >= LED_PERIOD_MS)
+        {
+            led2_tick += LED_PERIOD_MS;
+            if (led2_enabled)
+            {
+                led2_on = (uint8_t)!led2_on;
+                HAL_GPIO_WritePin(LED2_PORT, LED2_PIN, led2_on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+            }
+        }
+        if (led3_on && (uint32_t)(now - led3_tick) >= LED3_PULSE_MS)
+        {
+            led3_on = 0U;
+            HAL_GPIO_WritePin(LED3_PORT, LED3_PIN, LED_OFF_LEVEL);
+        }
+        if (key2_pending_single && (uint32_t)(now - key2_first_release_at) > DOUBLE_CLICK_MS)
+        {
+            key2_pending_single = 0U;
+            led1_on = (uint8_t)!led1_on;
+            HAL_GPIO_WritePin(LED1_PORT, LED1_PIN, led1_on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+            display_dirty = 1U;
+        }
+        if ((int32_t)(now - status_until) >= 0 && status_until != 0U)
+        {
+            status_until = 0U;
+            strcpy(status_text, "READY");
+            display_dirty = 1U;
+        }
+        if (uart_frame_ready)
+        {
+            __disable_irq();
+            uart_frame_ready = 0U;
+            __enable_irq();
+            ProcessUartFrame();
+        }
+        if (display_dirty)
+        {
+            DrawScreen();
+        }
+    }
+}
+
+static void SetStatus(const char *text, uint32_t duration_ms)
+{
+    strncpy(status_text, text, sizeof(status_text) - 1U);
+    status_text[sizeof(status_text) - 1U] = '\0';
+    status_until = HAL_GetTick() + duration_ms;
+    display_dirty = 1U;
+}
+
+static void DrawLine(uint8_t line, const char *text)
+{
+    char padded[17];
+    size_t n = strlen(text);
+    if (n > 16U) n = 16U;
+    memset(padded, ' ', 16U);
+    memcpy(padded, text, n);
+    padded[16] = '\0';
+    OLED_ShowString(line, 1U, padded);
+}
+
+static void DrawScreen(void)
+{
+    char text[17];
+    strcpy(text, "Count: 00");
+    text[7] = (char)('0' + count_value / 10U);
+    text[8] = (char)('0' + count_value % 10U);
+    DrawLine(1U, text);
+    DrawLine(2U, led1_on ? "LED1: ON" : "LED1: OFF");
+    DrawLine(3U, (led2_enabled && led2_on) ? "LED2: BLINK ON" : (led2_enabled ? "LED2: BLINK OFF" : "LED2: OFF"));
+    DrawLine(4U, status_text);
+    display_dirty = 0U;
+}
+
+static uint8_t ReadKeyRaw(const DebouncedKey *key)
+{
+    return (uint8_t)(HAL_GPIO_ReadPin(key->port, key->pin) == GPIO_PIN_SET);
+}
+
+static uint8_t UpdateKey(DebouncedKey *key, uint32_t now)
+{
+    uint8_t raw = ReadKeyRaw(key);
+    if (raw != key->raw_last)
+    {
+        key->raw_last = raw;
+        key->raw_changed_at = now;
+    }
+    if ((raw != key->stable) && (uint32_t)(now - key->raw_changed_at) >= DEBOUNCE_MS)
+    {
+        key->stable = raw;
+        key->pressed = (uint8_t)(raw == 0U);
+        if (key->pressed) key->pressed_at = now;
+        return 1U;
+    }
+    return 0U;
+}
+
+static void ProcessKey1(uint32_t now)
+{
+    if (UpdateKey(&key1, now) && key1.pressed)
+    {
+        count_value = (count_value >= 10U) ? 0U : (uint8_t)(count_value + 1U);
+        led3_on = 1U;
+        led3_tick = now;
+        HAL_GPIO_WritePin(LED3_PORT, LED3_PIN, LED_ON_LEVEL);
+        display_dirty = 1U;
+    }
+}
+
+static void ProcessKey2(uint32_t now)
+{
+    /* 即使主循环刚好被其他短操作占用，也先结算已超时的单击。 */
+    if (key2_pending_single && (uint32_t)(now - key2_first_release_at) > DOUBLE_CLICK_MS)
+    {
+        key2_pending_single = 0U;
+        led1_on = (uint8_t)!led1_on;
+        HAL_GPIO_WritePin(LED1_PORT, LED1_PIN, led1_on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+        display_dirty = 1U;
+    }
+    uint8_t changed = UpdateKey(&key2, now);
+    if (changed && key2.pressed)
+    {
+        key2_long_fired = 0U;
+        key2_second_press = 0U;
+        if (key2_pending_single && (uint32_t)(now - key2_first_release_at) <= DOUBLE_CLICK_MS)
+        {
+            key2_pending_single = 0U;
+            key2_second_press = 1U;
+        }
+        else
+        {
+            key2_pending_single = 0U;
+        }
+    }
+    if (key2.pressed && !key2_long_fired && (uint32_t)(now - key2.pressed_at) >= LONG_PRESS_MS)
+    {
+        key2_long_fired = 1U;
+        key2_pending_single = 0U;
+        if (Flash_SaveCount(count_value)) SetStatus("SAVE OK", 2500U);
+        else SetStatus("SAVE ERR", 2500U);
+    }
+    if (changed && !key2.pressed)
+    {
+        if (key2_long_fired)
+        {
+            /* 长按事件已发生，释放时不再产生短按或双击事件。 */
+        }
+        else if (key2_second_press)
+        {
+            key2_second_press = 0U;
+            led2_enabled = (uint8_t)!led2_enabled;
+            if (!led2_enabled)
+            {
+                led2_on = 0U;
+                HAL_GPIO_WritePin(LED2_PORT, LED2_PIN, LED_OFF_LEVEL);
+            }
+            else
+            {
+                led2_tick = now;
+            }
+            display_dirty = 1U;
+        }
+        else
+        {
+            key2_pending_single = 1U;
+            key2_first_release_at = now;
+        }
+    }
+}
+
+static void Flash_LoadCount(void)
+{
+    const volatile uint16_t *data = (const volatile uint16_t *)FLASH_PAGE_ADDRESS;
+    uint16_t magic = data[0];
+    uint16_t packed = data[1];
+    uint8_t value = (uint8_t)packed;
+    uint8_t inverse = (uint8_t)(packed >> 8);
+    if (magic == FLASH_MAGIC && value <= 99U && (uint8_t)(value ^ inverse) == 0xFFU)
+        count_value = value;
+    else
+        count_value = 0U;
+}
+
+static uint8_t Flash_SaveCount(uint8_t value)
+{
+    FLASH_EraseInitTypeDef erase;
+    uint32_t page_error = 0U;
+    uint16_t packed = (uint16_t)value | ((uint16_t)(uint8_t)~value << 8);
+    HAL_StatusTypeDef result;
+    if (value > 99U) return 0U;
+    if (HAL_FLASH_Unlock() != HAL_OK) return 0U;
+    erase.TypeErase = FLASH_TYPEERASE_PAGES;
+    erase.PageAddress = FLASH_PAGE_ADDRESS;
+    erase.NbPages = 1U;
+    result = HAL_FLASHEx_Erase(&erase, &page_error);
+    if (result == HAL_OK) result = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, FLASH_PAGE_ADDRESS, FLASH_MAGIC);
+    if (result == HAL_OK) result = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, FLASH_PAGE_ADDRESS + 2U, packed);
+    (void)HAL_FLASH_Lock();
+    return (uint8_t)(result == HAL_OK);
+}
+
+static void ProcessUartFrame(void)
+{
+    uint8_t frame[6], calc, execute = 0U;
+    char reply[128];
+    uint8_t i;
+    for (i = 0U; i < 6U; ++i) frame[i] = uart_frame[i];
+    calc = (uint8_t)(frame[2] ^ frame[3]);
+    if (frame[0] == 0xAAU && frame[1] == 0x55U && frame[5] == 0x0DU && calc == frame[4])
+    {
+        if (frame[2] == 0x01U && frame[3] <= 0x63U)
+        {
+            count_value = frame[3];
+            execute = 1U;
+            display_dirty = 1U;
+        }
+        else if (frame[2] == 0x02U && frame[3] <= 0x01U)
+        {
+            led1_on = frame[3];
+            HAL_GPIO_WritePin(LED1_PORT, LED1_PIN, led1_on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+            execute = 1U;
+            display_dirty = 1U;
+        }
+    }
+    (void)snprintf(reply, sizeof(reply),
+        "RX=%02X %02X %02X %02X %02X %02X CHK_CALC=%02X CHK_RX=%02X RESULT=%s\r\n",
+        frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], calc, frame[4], execute ? "EXEC" : "DROP");
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)reply, (uint16_t)strlen(reply), 100U);
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    uint8_t byte = uart_rx_byte;
+    if (huart->Instance == USART1)
+    {
+        switch (uart_rx_state)
+        {
+            case 0U: if (byte == 0xAAU) { uart_frame[0] = byte; uart_rx_state = 1U; } break;
+            case 1U: if (byte == 0x55U) { uart_frame[1] = byte; uart_rx_state = 2U; }
+                     else { uart_rx_state = (byte == 0xAAU) ? 1U : 0U; if (byte == 0xAAU) uart_frame[0] = byte; } break;
+            case 2U: uart_frame[2] = byte; uart_rx_state = 3U; break;
+            case 3U: uart_frame[3] = byte; uart_rx_state = 4U; break;
+            case 4U: uart_frame[4] = byte; uart_rx_state = 5U; break;
+            default:
+                uart_frame[5] = byte;
+                if (byte == 0x0DU) uart_frame_ready = 1U;
+                uart_rx_state = (byte == 0xAAU) ? 1U : 0U;
+                if (byte == 0xAAU) uart_frame[0] = byte;
+                break;
+        }
+        (void)HAL_UART_Receive_IT(&huart1, (uint8_t *)&uart_rx_byte, 1U);
+    }
+}
+
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef gpio = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_AFIO_CLK_ENABLE();
+    __HAL_AFIO_REMAP_SWJ_NOJTAG();
+
+    gpio.Pin = LED1_PIN | LED2_PIN | LED3_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &gpio);
+    HAL_GPIO_WritePin(GPIOA, gpio.Pin, LED_OFF_LEVEL);
+
+    gpio.Pin = KEY1_PIN | KEY2_PIN;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    gpio.Pin = GPIO_PIN_9;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(GPIOA, &gpio);
+    gpio.Pin = GPIO_PIN_10;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &gpio);
+}
+
+static void MX_USART1_UART_Init(void)
+{
+    __HAL_RCC_USART1_CLK_ENABLE();
+    huart1.Instance = USART1;
+    huart1.Init.BaudRate = 115200U;
+    huart1.Init.WordLength = UART_WORDLENGTH_8B;
+    huart1.Init.StopBits = UART_STOPBITS_1;
+    huart1.Init.Parity = UART_PARITY_NONE;
+    huart1.Init.Mode = UART_MODE_TX_RX;
+    huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart1) != HAL_OK) Error_Handler();
+    HAL_NVIC_SetPriority(USART1_IRQn, 1U, 0U);
+    HAL_NVIC_EnableIRQ(USART1_IRQn);
+}
+
+static void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef osc = {0};
+    RCC_ClkInitTypeDef clk = {0};
+    osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    osc.HSEState = RCC_HSE_ON;
+    osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    osc.HSIState = RCC_HSI_ON;
+    osc.PLL.PLLState = RCC_PLL_ON;
+    osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    osc.PLL.PLLMUL = RCC_PLL_MUL9;
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) Error_Handler();
+    clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    clk.APB1CLKDivider = RCC_HCLK_DIV2;
+    clk.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
+}
+
+static void Error_Handler(void)
+{
+    __disable_irq();
+    while (1) { }
+}

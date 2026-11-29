@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"E:/RM/test/STM32OLED/cmake-build-ascii/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
